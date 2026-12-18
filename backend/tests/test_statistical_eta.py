@@ -1,3 +1,4 @@
+from datetime import timedelta
 from unittest.mock import AsyncMock
 from app.core.eta_calculator import EtaCalculator
 from app.core.history import History
@@ -36,3 +37,19 @@ def test_fallback_does_not_cross_direction_or_version():
     assert h.lookup("run", 1, "a", 0, 1, START) is not None
     assert h.lookup("run", 1, "b", 0, 1, START) is None
     assert h.lookup("run", 1, "a", 1, 1, START) is None
+
+
+def test_time_buckets_follow_actual_departure_and_predicted_arrival():
+    t = confirmed()
+    observe(t, 1.2, 80)
+    j = t.states["tram"]
+    j.departure["departed_at"] = START + timedelta(minutes=59, seconds=55)
+    j.observed_at = START + timedelta(hours=1, seconds=5)
+    h = History(AsyncMock())
+    h.stats["run", 1, j.version, 0, 1, 1, 13] = (80, 100, 140, 5)
+    h.stats["dwell", 1, j.version, 0, 2, 1, 14] = (15, 25, 30, 5)
+    h.stats["run", 1, j.version, 0, 2, 1, 14] = (60, 80, 100, 5)
+    estimates = EtaCalculator().predict(j, catalog()[0], h)
+    assert estimates[0][1]["eta_seconds"] == 80
+    assert estimates[1][1]["eta_seconds"] == 80 + 25 + 80
+    assert estimates[1][1]["eta_source"] == "history"

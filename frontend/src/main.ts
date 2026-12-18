@@ -28,10 +28,15 @@ async function main() {
   const statusDot = document.getElementById("status-dot")!;
   const statusText = document.getElementById("status-text")!;
   const vehicleCount = document.getElementById("vehicle-count")!;
+  const plurals = new Intl.PluralRules("ru");
   const vehicleListEl = document.getElementById("vehicle-list")!;
   const stationDetailEl = document.getElementById("station-detail")!;
   const stopSearchEl = document.getElementById("stop-search") as HTMLInputElement;
   const routeFilterEl = document.getElementById("route-filter")!;
+  const forecastToggle = document.getElementById("forecast-toggle") as HTMLInputElement;
+  const forecastHint = document.getElementById("forecast-hint")!;
+  forecastToggle.checked = store.state.forecastEnabled;
+  forecastToggle.addEventListener("change", () => store.setForecastEnabled(forecastToggle.checked));
 
   // Tabs
   const tabs = document.querySelectorAll<HTMLElement>(".tab");
@@ -72,16 +77,21 @@ async function main() {
 
   wsClient.subscribe((msg) => store.updateVehicles(msg.vehicles));
 
-  let lastSelectedStop: number | null = null;
-
   const listIsVisible = () => document.getElementById("tab-list")?.classList.contains("active") && !document.hidden;
+  vehicleLayer.onExpiry = () => {
+    if (listIsVisible()) renderVehicleList(vehicleListEl, store.getVisibleVehicles());
+  };
   store.subscribe((change) => {
-    if (change === "vehicles" || change === "filter" || change === "routes") {
+    if (change === "forecast") {
+      forecastHint.hidden = !store.state.forecastEnabled;
+    }
+    if (change === "vehicles" || change === "filter" || change === "routes" || change === "forecast") {
       const visible = store.getVisibleVehicles();
-      vehicleLayer.update(visible);
+      vehicleLayer.update(visible, store.state.forecastEnabled);
       vehicleLayer.setHighlightedVehicles(store.state.highlightedVehicleIds);
       if (listIsVisible()) renderVehicleList(vehicleListEl, visible);
-      vehicleCount.textContent = `${visible.length} трамваев`;
+      const count = plurals.select(visible.length);
+      vehicleCount.textContent = `${visible.length} ${count === "one" ? "трамвай" : count === "few" ? "трамвая" : "трамваев"}`;
     }
     if (change === "selection" || change === "highlight") {
       vehicleLayer.setHighlightedVehicles(store.state.highlightedVehicleIds);
@@ -90,11 +100,10 @@ async function main() {
       routeLayer.setVisibility(store.state.routes, store.state.enabledRoutes);
       stopLayer.setDimming(store.getActiveStopIds());
     }
-    if (change === "selection") {
+    if (change === "selection" || (change === "forecast" && store.state.selectedStop !== null)) {
       stopLayer.highlightStop(store.state.selectedStop);
       cancelStationDetail();
-      lastSelectedStop = store.state.selectedStop;
-      const stop = store.state.stops.find((s) => s.id === lastSelectedStop);
+      const stop = store.state.stops.find((s) => s.id === store.state.selectedStop);
       if (stop) void renderStationDetail(stationDetailEl, stop);
       else stationDetailEl.innerHTML = '<div style="color:var(--text-muted);padding:12px;text-align:center">Остановка не выбрана</div>';
     }
@@ -109,7 +118,6 @@ async function main() {
     try {
       const routes = await getRoutes();
       routeLayer.loadRoutes(routes);
-      vehicleLayer.loadRoutes(routes);
       store.setRoutes(routes);
       renderRouteFilter(routeFilterEl, routes);
     } catch (e) {

@@ -28,6 +28,7 @@ async def list_stops(session: AsyncSession = Depends(get_session)):
 async def get_arrivals(
     stop_id: int,
     route: int | None = None,
+    forecast: bool = False,
     session: AsyncSession = Depends(get_session),
 ):
     """Get upcoming tram arrivals at a stop."""
@@ -40,7 +41,7 @@ async def get_arrivals(
 
     arrivals_data = []
     if tracker:
-        arrivals_data = tracker.get_vehicles_for_stop(stop_id, route_filter=route)
+        arrivals_data = tracker.get_vehicles_for_stop(stop_id, route_filter=route, forecast=forecast)
 
     return StopArrivals(
         stop_id=stop.id,

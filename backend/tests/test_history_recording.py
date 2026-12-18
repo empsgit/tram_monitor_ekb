@@ -105,6 +105,26 @@ def test_missed_stop_does_not_create_multi_stop_segment():
     assert t.states["tram"].passed == 2
 
 
+def test_stopped_between_stops_after_missed_departure_advances_without_timing_sample():
+    t = confirmed()
+    result = observe(t, 1.5, 120, speed=0)
+    assert result.accepted and not result.visits and not result.segments
+    assert t.states["tram"].visit is None
+    assert t.states["tram"].departure is None
+    assert t.next_stops("tram", catalog())[0].stop_id == 2
+    arrival = observe(t, 2, 180)
+    assert arrival.visits[0]["stop_index"] == 2
+    assert not arrival.segments
+
+
+def test_stationary_fix_requires_forward_progress_beyond_stop_to_clear_visit():
+    for pos in (1.1, 0.7):
+        t = confirmed()
+        observe(t, pos, 120, speed=0)
+        assert t.states["tram"].visit["stop_index"] == 1
+        assert t.next_stops("tram", catalog())[0].stop_id == 1
+
+
 def test_stationary_gap_preserves_direction_but_not_timing_sample():
     t = confirmed()
     observe(t, 1, 70, speed=0)

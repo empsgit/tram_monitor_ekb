@@ -24,6 +24,14 @@
           <button class="tab" data-tab="list">Трамваи</button>
           <button class="tab" data-tab="station">Остановка</button>
         </div>
+        <label class="forecast-option">
+          <input type="checkbox" id="forecast-toggle" autocomplete="off" aria-describedby="forecast-hint" />
+          Прогноз движения и прибытия
+        </label>
+        <div class="forecast-hint" id="forecast-hint" hidden>
+          <span class="gps-key"></span> GPS
+          <span class="forecast-key"></span> Прогноз до 1 мин от замера
+        </div>
       </div>
       <div class="panel-body">
         <div id="tab-routes" class="tab-content active">

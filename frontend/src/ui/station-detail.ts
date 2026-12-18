@@ -1,15 +1,24 @@
 /** Renders station arrivals detail. */
 
-import { getStopArrivals, type StopInfo, type StopArrivals } from "../services/api-client";
+import { arrivalExpiresAt, getStopArrivals, type StopInfo, type StopArrival, type StopArrivals } from "../services/api-client";
 import { LatestRequest } from "../services/latest-request";
 import { store } from "../services/state";
 import { flyTo } from "../map/map-controller";
+import { escapeHtml } from "./escape-html";
 
-function formatEta(seconds: number | null | undefined, signalLost = false): string {
-  if (signalLost) return "Нет сигнала";
+function formatEta(seconds: number | null | undefined): string {
   if (seconds == null) return "—";
   if (seconds < 60) return "<1 мин";
   return `${Math.ceil(seconds / 60)} мин`;
+}
+
+function arrivalSource(arrival: StopArrival, forecast: boolean): string {
+  const adjusted = forecast && arrival.gps_adjusted;
+  switch (arrival.eta_source) {
+    case "history": return adjusted ? "GPS + история" : "По истории";
+    case "mixed": return adjusted ? "GPS + история и оценка" : "Частично по истории";
+    default: return adjusted ? "GPS + оценка" : "Оценка, мало истории";
+  }
 }
 
 function stopDisplayName(stop: StopInfo): string {
@@ -68,66 +77,88 @@ export function renderStopSearch(
 }
 
 const requests = new LatestRequest();
-const cache = new Map<number, { data: StopArrivals; receivedAt: number }>();
-let pendingStop: number | null = null;
-let displayedStop: number | null = null;
+type CachedArrivals = { data: StopArrivals; receivedAt: number };
+const cache = new Map<string, CachedArrivals>();
+let pendingKey: string | null = null;
+let displayedKey: string | null = null;
+let expiryTimer: number | undefined;
 
 export function cancelStationDetail(): void {
   requests.cancel();
-  pendingStop = null;
-  displayedStop = null;
+  window.clearTimeout(expiryTimer);
+  pendingKey = null;
+  displayedKey = null;
 }
 
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+// Expire individual rows even if the next refresh is delayed or fails.
+function expireArrivals(container: HTMLElement): void {
+  window.clearTimeout(expiryTimer);
+  const now = Date.now();
+  let next = Infinity;
+  for (const el of container.querySelectorAll<HTMLElement>("[data-expires]")) {
+    const expires = Number(el.dataset.expires);
+    if (expires > now) {
+      next = Math.min(next, expires);
+    } else {
+      el.textContent = "Нет сигнала";
+      el.removeAttribute("title");
+      delete el.dataset.expires;
+    }
+  }
+  if (next < Infinity) expiryTimer = window.setTimeout(() => expireArrivals(container), next - now);
 }
 
-function paint(container: HTMLElement, stop: StopInfo, data: StopArrivals): void {
+function paint(container: HTMLElement, stop: StopInfo, { data, receivedAt }: CachedArrivals): void {
   store.setHighlightedVehicles(data.arrivals.map((a) => a.vehicle_id));
   let html = stationHeader(stop);
   if (!data.arrivals.length) {
     html += '<div style="color:var(--text-muted);padding:12px">Нет ближайших трамваев</div>';
   }
   for (const a of data.arrivals) {
-    const source = a.eta_source === "history" ? "По истории" : a.eta_source === "mixed" ? "Частично по истории" : "Оценка, мало истории";
-    const range = a.eta_min_seconds != null && a.eta_max_seconds != null && !a.signal_lost
+    const source = arrivalSource(a, store.state.forecastEnabled);
+    const range = a.eta_min_seconds != null && a.eta_max_seconds != null
       ? `, ${Math.floor(a.eta_min_seconds / 60)}-${Math.ceil(a.eta_max_seconds / 60)} мин` : "";
     html += `<div class="arrival-row">
       <div><span class="arrival-route" style="color:var(--accent)">${escapeHtml(a.route)}</span>
       <span style="color:var(--text-muted);font-size:12px;margin-left:6px">#${escapeHtml(a.board_num)}</span></div>
-      <div class="arrival-eta" title="${source}${range}">${formatEta(a.eta_seconds, a.signal_lost)}
-      <div style="font-size:10px;color:var(--text-muted)">${a.signal_lost ? "" : source}</div></div>
+      <div class="arrival-eta" data-expires="${arrivalExpiresAt(a, receivedAt)}" title="${source}${range}">${formatEta(a.eta_seconds)}
+      <div style="font-size:10px;color:var(--text-muted)">${source}</div></div>
     </div>`;
   }
   container.innerHTML = html;
+  expireArrivals(container);
   bindClearSelection(container);
-  displayedStop = stop.id;
 }
 
 export async function renderStationDetail(container: HTMLElement, stop: StopInfo, refresh = false): Promise<void> {
-  if (store.state.selectedStop !== stop.id || pendingStop === stop.id) return;
-  const cached = cache.get(stop.id);
-  if (displayedStop !== stop.id) {
-    if (cached) paint(container, stop, cached.data);
+  const forecast = store.state.forecastEnabled;
+  const key = `${stop.id}:${forecast}`;
+  if (store.state.selectedStop !== stop.id || pendingKey === key) return;
+  const cached = cache.get(key);
+  if (displayedKey !== key) {
+    displayedKey = key;
+    if (cached) paint(container, stop, cached);
     else {
       container.innerHTML = `${stationHeader(stop)}<div style="color:var(--text-muted);padding:12px">Загрузка...</div>`;
       bindClearSelection(container);
-      displayedStop = stop.id;
     }
   }
   if (!refresh && cached && Date.now() - cached.receivedAt < 10000) return;
   const request = requests.start();
-  pendingStop = stop.id;
+  const isCurrent = () => request.isCurrent() && store.state.selectedStop === stop.id &&
+    store.state.forecastEnabled === forecast;
+  pendingKey = key;
   try {
-    const data = await getStopArrivals(stop.id, undefined, request.signal);
-    if (!request.isCurrent() || store.state.selectedStop !== stop.id) return;
-    cache.delete(stop.id);
-    cache.set(stop.id, { data, receivedAt: Date.now() });
+    const data = await getStopArrivals(stop.id, undefined, request.signal, forecast);
+    if (!isCurrent()) return;
+    const entry = { data, receivedAt: Date.now() };
+    cache.delete(key);
+    cache.set(key, entry);
     if (cache.size > 100) cache.delete(cache.keys().next().value!);
-    paint(container, stop, data);
+    paint(container, stop, entry);
   } catch {
-    if (!request.isCurrent() || store.state.selectedStop !== stop.id) return;
-    if (cached) paint(container, stop, cached.data);
+    if (!isCurrent()) return;
+    if (cached) paint(container, stop, cached);
     else {
       store.setHighlightedVehicles(null);
       container.innerHTML = stationHeader(stop);
@@ -135,7 +166,7 @@ export async function renderStationDetail(container: HTMLElement, stop: StopInfo
     }
     container.insertAdjacentHTML("beforeend", '<div style="color:var(--accent);padding:12px">Не удалось обновить данные. Повторим запрос.</div>');
   } finally {
-    if (request.isCurrent()) pendingStop = null;
+    if (request.isCurrent()) pendingKey = null;
   }
 }
 

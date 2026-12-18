@@ -2,6 +2,11 @@
 
 Real-time tram tracking application for Yekaterinburg, Russia. Shows live tram positions, routes, stops, and estimated arrival times on an interactive map.
 
+The **Прогноз движения и прибытия** checkbox is off by default. It shows a
+short-term estimate alongside the last GPS fix and adjusts arrivals for trams
+with enough evidence of forward motion. A dark dot marks the fix and a dashed
+ring marks the estimate. Unchecking the box immediately restores the GPS view.
+
 ## Recovery Deployment
 
 On a clean Linux host with Docker Engine and the Compose plugin installed:
@@ -55,16 +60,18 @@ All raw data comes from `map.ettu.ru` with `apiKey=111`:
 | Endpoint | Data | Poll Frequency |
 |---|---|---|
 | `/api/v2/tram/boards/` | Live tram positions (device ID, board number, route, lat/lon, speed, course) | Every 10s |
-| `/api/v2/tram/routes/` | Route definitions (route ID, number, name, ordered list of stop IDs per direction via `elements[].path[]`) | At startup |
-| `/api/v2/tram/points/` | All tram stops (ID, NAME, LAT, LON, STATUS, DIRECTION) | At startup |
+| `/api/v2/tram/routes/` | Route definitions and ordered stop and waypoint IDs per direction via `elements[].full_path[]` | At startup and hourly |
+| `/api/v2/tram/points/` | All tram stops and waypoints (ID, NAME, LAT, LON, STATUS, DIRECTION) | Catalog load, cached for 7 days |
 
 **Important**: The points API returns uppercase field names. Each physical stop may have **two entries** with the same name but different IDs and different `DIRECTION` values (e.g. `"на Пионерскую"` vs `"на Техучилище"`), representing opposite travel directions at that stop.
 
-### 2. Route Geometry (OSRM)
+### 2. Route Geometry
 
-The ETTU routes API only provides an **ordered list of stop IDs** per direction — no street-level geometry. Connecting stops with straight lines gives inaccurate routes.
+Motion forecasts follow the ordered ETTU points for the confirmed direction
+between successive named stops. Unnamed points retain the bends in the track.
 
-To get real road-following geometry, the tracker calls the **OSRM public router**:
+The map's route overlay uses OpenStreetMap geometry where available. Its fallback
+is the **OSRM public router**:
 
 ```
 https://router.project-osrm.org/route/v1/driving/{lon1},{lat1};{lon2},{lat2};...?overview=full&geometries=geojson
@@ -110,7 +117,10 @@ pixel ratio/tile cache size for mobile devices. If loading or WebGL initializati
 fails, standard OSM raster tiles are an automatic fallback (no layer switcher).
 Attribution remains in the sidebar. See https://openfreemap.org/quick_start/.
 
-Markers show received GPS fixes without interpolation or extrapolation.
+Default markers show received GPS fixes. The optional forecast uses two
+observations and a directed route segment. It expires 60 seconds after the fix
+and cannot travel more than 200 m or cross the next stop. See
+[forecast limits and API](docs/HISTORY.md#optional-motion-forecast).
 Stop requests use cancellation and a generation guard, with a small response
 cache and background refresh. Old requests cannot overwrite a newly selected
 stop. Filter/selection events no longer rebuild every map layer and hidden list.
@@ -122,7 +132,7 @@ Disabling all routes hides all vehicles. Clearing selection restores stop stylin
 | GET | `/api/routes` | List all routes with geometry and stop_ids |
 | GET | `/api/routes/{id}` | Route detail with stops |
 | GET | `/api/stops` | List all stops with direction |
-| GET | `/api/stops/{id}/arrivals` | Upcoming trams at a stop |
+| GET | `/api/stops/{id}/arrivals` | Upcoming trams at a stop, optional `?forecast=true` |
 | GET | `/api/vehicles` | All active vehicles |
 | GET | `/api/vehicles/{id}` | Single vehicle state |
 | GET | `/api/diagnostics` | Pipeline diagnostics (route-stop resolution, geometry, matching stats) |
@@ -141,6 +151,7 @@ Disabling all routes hides all vehicles. Clearing selection restores stop stylin
   "total_vehicles": 85,
   "vehicles_matched_to_route": 72,
   "vehicles_unmatched": 13,
+  "vehicles_with_forecast": 24,
   "routes": [
     {
       "route_id": 1,
@@ -164,7 +175,8 @@ Disabling all routes hides all vehicles. Clearing selection restores stop stylin
 Use this to identify:
 - **Unresolved stops**: IDs in route paths that don't exist in the points API
 - **Unnamed stops**: Stops with coordinates but no name (STATUS=0 or empty NAME)
-- **Vehicle matching rate**: How many trams are successfully snapped to their routes
+- **Vehicle matching rate**: How many trams have confirmed their route direction
+- **Forecast availability**: How many vehicles have a current motion estimate
 - **Stop ordering**: Verify stops are in the correct sequence along each route direction
 
 ## Running

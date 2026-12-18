@@ -1,5 +1,12 @@
 /** WebSocket client for real-time vehicle updates. */
 
+export interface NextStop {
+  id: number;
+  name: string;
+  eta_seconds: number | null;
+  eta_source: "history" | "mixed" | "fallback";
+}
+
 export interface VehicleData {
   id: string;
   board_num: string;
@@ -10,7 +17,14 @@ export interface VehicleData {
   speed: number;
   course: number;
   prev_stop: { id: number; name: string } | null;
-  next_stops: Array<{ id: number; name: string; eta_seconds: number | null }>;
+  next_stops: NextStop[];
+  direction: number | null;
+  direction_status: string;
+  forecast?: {
+    valid_for_seconds: number;
+    path: [seconds: number, lat: number, lon: number][];
+    next_stops: NextStop[];
+  } | null;
   progress: number | null;
   timestamp: string | null;
   signal_lost: boolean;

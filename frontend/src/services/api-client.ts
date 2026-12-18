@@ -17,20 +17,31 @@ export interface StopInfo {
   lon: number;
 }
 
+export interface StopArrival {
+  vehicle_id: string;
+  board_num: string;
+  route: string;
+  route_id: number | null;
+  eta_seconds: number | null;
+  eta_min_seconds?: number | null;
+  eta_max_seconds?: number | null;
+  eta_source?: "history" | "mixed" | "fallback";
+  signal_lost: boolean;
+  gps_adjusted: boolean;
+  timestamp: string | null;
+}
+
 export interface StopArrivals {
   stop_id: number;
   stop_name: string;
-  arrivals: Array<{
-    vehicle_id: string;
-    board_num: string;
-    route: string;
-    route_id: number;
-    eta_seconds: number | null;
-    eta_min_seconds?: number | null;
-    eta_max_seconds?: number | null;
-    eta_source?: "history" | "mixed" | "fallback";
-    signal_lost: boolean;
-  }>;
+  arrivals: StopArrival[];
+}
+
+// Match JourneyTracker.FRESH_SECONDS. A repeated response cannot renew a GPS fix.
+export function arrivalExpiresAt(arrival: StopArrival, receivedAt: number): number {
+  if (arrival.signal_lost) return 0;
+  const observedAt = arrival.timestamp ? Date.parse(arrival.timestamp) : NaN;
+  return Number.isFinite(observedAt) ? Math.min(observedAt, receivedAt) + 120_000 : 0;
 }
 
 const BASE = "/api";
@@ -53,8 +64,11 @@ export async function getStops(): Promise<StopInfo[]> {
 export async function getStopArrivals(
   stopId: number,
   route?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  forecast = false
 ): Promise<StopArrivals> {
-  const params = route ? `?route=${route}` : "";
-  return fetchJson(`/stops/${stopId}/arrivals${params}`, signal);
+  const params = new URLSearchParams();
+  if (route != null) params.set("route", String(route));
+  if (forecast) params.set("forecast", "true");
+  return fetchJson(`/stops/${stopId}/arrivals${params.size ? `?${params}` : ""}`, signal);
 }

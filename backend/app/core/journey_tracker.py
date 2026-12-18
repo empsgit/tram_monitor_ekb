@@ -24,6 +24,7 @@ class Journey:
     direction: int | None = None
     passed: int = -1
     observed_at: datetime | None = None
+    previous_fix: tuple[datetime, float, float] | None = None
     lat: float = 0
     lon: float = 0
     speed: float = 0
@@ -75,6 +76,7 @@ class JourneyTracker:
             if distance > 100 + 35 * dt:
                 # Break timing continuity even if a later fix returns to the route.
                 state.departure = None
+                state.previous_fix = None
                 if state.visit:
                     state.visit["quality"] = "gap"
                 return Observation("gps_jump")
@@ -87,6 +89,8 @@ class JourneyTracker:
                     # standing at the same fix, however, keeps its direction.
                     state = Journey(route_id, version)
                     self.states[vehicle_id] = state
+        if state.observed_at:
+            state.previous_fix = (state.observed_at, state.lat, state.lon)
         state.observed_at, state.lat, state.lon, state.speed = observed_at, lat, lon, speed
         result = Observation("accepted", accepted=True)
 
@@ -118,7 +122,8 @@ class JourneyTracker:
             stop = stops[index]
             distance = _gps_dist_m(lat, lon, stop.lat, stop.lon)
             state.visit["min_distance"] = min(state.visit["min_distance"], distance)
-            if distance >= self.DEPARTURE_RADIUS and distance - state.visit["min_distance"] >= 40 and speed > 0:
+            moved_away = distance >= self.DEPARTURE_RADIUS and distance - state.visit["min_distance"] >= 40
+            if moved_away and speed > 0:
                 if index == len(stops) - 1:
                     alternatives = [d for d, seq in directions.items()
                                     if d != state.direction and len(seq) > 1
@@ -135,6 +140,14 @@ class JourneyTracker:
                         return result
                 elif self._forward(stop, stops[index + 1], lat, lon) > 40:
                     self._depart(state, observed_at, result)
+            elif moved_away and speed == 0 and index + 1 < len(stops):
+                # The tram may already be stopped at a light after a missed
+                # departure. Advance the stop list without inventing its time.
+                forward = self._forward(stop, stops[index + 1], lat, lon)
+                if forward >= self.DEPARTURE_RADIUS and distance ** 2 - forward ** 2 < 120 ** 2:
+                    state.passed = index
+                    state.visit = None
+                    state.departure = None
         stops = directions[state.direction]
 
         # Only forward stops are considered. Repeated stop IDs retain their sequence index.

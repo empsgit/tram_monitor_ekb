@@ -47,9 +47,40 @@ entire remaining route. With insufficient history, fallback uses 18 km/h and
 Bounds are sums of component quantiles, not calibrated confidence intervals.
 Curved-segment remaining-distance estimation is still approximate.
 
-Countdown is capped at 30 seconds per actual observation and disabled at speed 0.
+Default countdown is capped at 30 seconds per actual observation and disabled at speed 0.
 After 120 seconds without a valid new fix, ETA is null, not an ever-decreasing
 fiction. The full arrival snapshot is retained; filtering precedes the 15-row cap.
+
+## Optional motion forecast
+
+The checkbox affects only the current browser session. Vehicle REST and
+WebSocket payloads keep `lat`, `lon` and `timestamp` as observed. The nullable
+`forecast` contains `valid_for_seconds`, a `path` of
+`[seconds_since_timestamp, latitude, longitude]` and its own `next_stops`.
+The first point is the GPS fix. Both sets of arrival estimates already include
+the source delay as of the poll. The browser only interpolates the position.
+
+The backend matches two consecutive accepted fixes up to 60 seconds apart to
+one outgoing segment of the confirmed direction. It uses ordered ETTU
+`full_path` waypoints, including unnamed points, and rejects gaps in the path,
+ambiguous matches, offsets over 45 m and forward progress below 8 m. A current
+visit, zero speed, an implausible movement or a lost signal suppresses motion.
+
+Speed weights are 50% measured progress, 25% reported velocity and 25% typical
+segment speed. Typical speed uses the segment median and the measured run
+length between the 90 m departure and 60 m arrival radii. It falls back to
+5 m/s. These weights are heuristics. The projection stops at the earliest of
+60 seconds, 200 m or entry to the next stop's 60 m radius. The remaining
+distance uses typical speed. Later stops retain their run and dwell estimates.
+The forecast countdown is limited to the projected travel time. A new accepted
+fix replaces the forecast. Repeated ATIME cannot extend the horizon.
+
+`GET /api/stops/{id}/arrivals?forecast=true` applies the same correction before
+sorting and limiting the response. `gps_adjusted` identifies an active correction
+and `timestamp` carries the observation time. Without a usable projection the
+client keeps the GPS point and the default ETA. After 120 seconds without a
+fresh observation the ETA disappears. Predicted positions never enter the
+tracker, stop detector, training history or database.
 
 ## Retention and Operations
 

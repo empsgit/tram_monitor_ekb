@@ -15,6 +15,12 @@ class NextStopInfo(BaseModel):
     eta_source: str = "fallback"
 
 
+class VehicleForecast(BaseModel):
+    valid_for_seconds: int
+    path: list[tuple[float, float, float]]  # seconds from timestamp, lat, lon
+    next_stops: list[NextStopInfo] = []
+
+
 class VehicleState(BaseModel):
     id: str
     board_num: str
@@ -31,6 +37,7 @@ class VehicleState(BaseModel):
     signal_lost: bool = False
     direction: int | None = None
     direction_status: str = "learning"
+    forecast: VehicleForecast | None = None
 
 
 class VehicleSnapshot(BaseModel):
@@ -54,6 +61,8 @@ class StopArrival(BaseModel):
     eta_source: str = "fallback"
     distance_m: float | None = None
     signal_lost: bool = False
+    timestamp: str | None = None
+    gps_adjusted: bool = False
 
 
 class StopArrivals(BaseModel):

@@ -3,7 +3,7 @@
 import type { VehicleData } from "./ws-client";
 import type { RouteInfo, StopInfo } from "./api-client";
 
-export type StateChange = "vehicles" | "routes" | "stops" | "filter" | "selection" | "highlight" | "connection";
+export type StateChange = "vehicles" | "routes" | "stops" | "filter" | "selection" | "highlight" | "connection" | "forecast";
 export type StateListener = (change: StateChange) => void;
 
 export interface AppState {
@@ -14,6 +14,7 @@ export interface AppState {
   selectedStop: number | null;
   highlightedVehicleIds: Set<string>;
   connected: boolean;
+  forecastEnabled: boolean;
 }
 
 export class Store {
@@ -25,6 +26,7 @@ export class Store {
     selectedStop: null,
     highlightedVehicleIds: new Set(),
     connected: false,
+    forecastEnabled: false,
   };
 
   private listeners: Set<StateListener> = new Set();
@@ -41,6 +43,12 @@ export class Store {
   setConnected(connected: boolean): void {
     this.state.connected = connected;
     this.notify("connection");
+  }
+
+  setForecastEnabled(enabled: boolean): void {
+    if (enabled === this.state.forecastEnabled) return;
+    this.state.forecastEnabled = enabled;
+    this.notify("forecast");
   }
 
   updateVehicles(vehicles: VehicleData[]): void {

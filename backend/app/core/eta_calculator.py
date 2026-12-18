@@ -4,6 +4,7 @@ import logging
 import math
 from datetime import timedelta
 
+from app.core.forecast import Motion, run_start
 from app.core.stop_detector import StopOnRoute
 
 logger = logging.getLogger(__name__)
@@ -27,7 +28,7 @@ def _gps_dist_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 class EtaCalculator:
     """Speed-based ETA using GPS distances along the stop sequence."""
 
-    def predict(self, journey, stops, history) -> list[tuple[StopOnRoute, dict]]:
+    def predict(self, journey, stops, history, motion: Motion | None = None) -> list[tuple[StopOnRoute, dict]]:
         """Use versioned run/dwell samples; speed is not extrapolated over a whole trip.
 
         The summed interquartile bounds are indicative, not a calibrated confidence interval.
@@ -40,7 +41,7 @@ class EtaCalculator:
         start = journey.passed + 1
         for index in range(start, len(stops)):
             stop = stops[index]
-            at = journey.observed_at + timedelta(seconds=middle)
+            at = run_start(journey) if index == start else journey.observed_at + timedelta(seconds=middle)
             distance = _gps_dist_m(journey.lat, journey.lon, stop.lat, stop.lon)
             at_stop = index == start and journey.visit is not None and journey.visit["stop_index"] == index
             if not at_stop:
@@ -56,6 +57,9 @@ class EtaCalculator:
                     b = max(15, length / 5.0)
                     a, c = b * 0.65, b * 1.6
                     fallback += 1
+                if index == start and motion:
+                    # Preserve the relative spread of this segment's estimates.
+                    fraction = motion.seconds_to_stop / b
                 low += a * fraction
                 middle += b * fraction
                 high += c * fraction
@@ -65,7 +69,8 @@ class EtaCalculator:
                 "eta_max_seconds": round(high) if middle <= 5400 else None,
                 "eta_source": "mixed" if historical and fallback else "history" if historical else "fallback",
             }))
-            dwell = history.lookup("dwell", journey.route_id, journey.version, journey.direction, index, at)
+            arrival = journey.visit["arrived_at"] if at_stop else journey.observed_at + timedelta(seconds=middle)
+            dwell = history.lookup("dwell", journey.route_id, journey.version, journey.direction, index, arrival)
             a, b, c = dwell[:3] if dwell else (10, 20, 45)
             elapsed = (journey.observed_at - journey.visit["arrived_at"]).total_seconds() if at_stop else 0
             low += max(0, a - elapsed)

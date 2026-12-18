@@ -14,12 +14,14 @@ from sqlalchemy import text
 from app.config import settings
 from app.core.broadcaster import Broadcaster
 from app.core.eta_calculator import EtaCalculator
+from app.core.forecast import HORIZON_SECONDS, predict_motion
 from app.core.history import History
 from app.core.journey_tracker import JourneyTracker, route_version
 from app.core.ettu_client import EttuClient, RawRoute, RawStop, RawVehicle
 from app.core.route_matcher import RouteMatcher
+from app.core.segment_path import SegmentPath, build_segment_paths
 from app.core.stop_detector import StopDetector, StopOnRoute
-from app.schemas.vehicle import VehicleState, NextStopInfo, StopInfo
+from app.schemas.vehicle import VehicleForecast, VehicleState, NextStopInfo, StopInfo
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,14 @@ EKB_BBOX = "56.7,60.4,56.95,60.8"
 # Approximate meters per degree at Yekaterinburg latitude (~56.8)
 LAT_M_PER_DEG = 111_320.0
 LON_M_PER_DEG = 111_320.0 * math.cos(math.radians(56.84))
+
+
+def _adjust_eta(estimate: dict, elapsed: float, lost: bool) -> dict:
+    adjusted = dict(estimate)
+    for key in ("eta_seconds", "eta_min_seconds", "eta_max_seconds"):
+        value = estimate[key]
+        adjusted[key] = None if lost or value is None else max(0, int(value - elapsed))
+    return adjusted
 
 
 def _stop_display_name(name: str, direction: str) -> str:
@@ -69,6 +79,7 @@ class VehicleTracker:
         self.journeys = JourneyTracker()
         self.history = History(session_factory)
         self._route_versions: dict[int, str] = {}
+        self._segment_paths: dict[int, dict[tuple[int, int], SegmentPath]] = {}
         self._history_seen: dict[str, datetime.datetime] = {}
 
         # route_num -> route_id mapping
@@ -126,7 +137,8 @@ class VehicleTracker:
         await staged._load_catalog()
         fields = ("route_matcher", "stop_detector", "_route_num_to_id", "_route_id_to_num",
                   "_route_geometries", "_route_stop_ids", "_route_stop_progress", "_stop_to_routes",
-                  "_stop_coords", "_stop_directions", "_diag_unresolved", "_diag_total_path_stops")
+                  "_stop_coords", "_stop_directions", "_diag_unresolved", "_diag_total_path_stops",
+                  "_segment_paths")
         for name in fields:
             setattr(self, name, getattr(staged, name))
         self._route_versions = {rid: route_version(directions)
@@ -193,6 +205,7 @@ class VehicleTracker:
                 else:
                     unresolved_ids.append(s["id"])
             route.stops = resolved_stops
+            self._segment_paths[route.id] = build_segment_paths(route.stops)
 
             # Resolve geometry stops (used for route line rendering)
             resolved_geom = []
@@ -276,7 +289,7 @@ class VehicleTracker:
             # Small delay between OSRM requests to avoid rate limiting
             await asyncio.sleep(0.3)
 
-        # Save to database (only named stops)
+        # Cache all waypoints. Only named stops have route_stops associations.
         await self._persist_routes_stops(routes, stops, stops_fetched=stops_fetched)
         logger.info(
             "Loaded %d routes, %d total stops (%d with geometry)",
@@ -366,7 +379,7 @@ class VehicleTracker:
         if journey and journey.direction in directions and journey.passed >= 0:
             stop = directions[journey.direction][journey.passed]
             state.prev_stop = StopInfo(id=stop.stop_id, name=stop.name)
-        # progress remains null: map positions are raw fixes, with no animation.
+        # lat/lon and progress never contain a prediction.
         return state
 
     async def maintain_history(self) -> None:
@@ -635,8 +648,7 @@ out geom;
                 },
             })
 
-        # Count vehicles with/without route match
-        matched = sum(1 for v in self.current_states.values() if v.progress is not None)
+        matched = sum(1 for v in self.current_states.values() if v.direction is not None)
         total_vehicles = len(self.current_states)
 
         return {
@@ -659,51 +671,73 @@ out geom;
             "total_vehicles": total_vehicles,
             "vehicles_matched_to_route": matched,
             "vehicles_unmatched": total_vehicles - matched,
+            "vehicles_with_forecast": sum(v.forecast is not None for v in self.current_states.values()),
             "routes": sorted(route_diags, key=lambda r: r["route_number"]),
         }
 
     def _rebuild_stop_arrivals_snapshot(self) -> None:
         snapshot: dict[int, list[dict]] = {}
         for vid, state in self.current_states.items():
+            state.forecast = None
             journey = self.journeys.states.get(vid)
             if not journey or journey.direction is None:
                 continue
             directions = self.stop_detector._stops.get(journey.route_id, {})
             if journey.direction not in directions:
                 continue
-            predictions = self.eta_calculator.predict(journey, directions[journey.direction], self.history)
+            stops = directions[journey.direction]
+            predictions = self.eta_calculator.predict(journey, stops, self.history)
             age = self._vehicle_data_age.get(vid, 0)
             correction = min(30, max(0, age)) if state.speed > 0 else 0
+            segment = self._segment_paths.get(journey.route_id, {}).get((journey.direction, journey.passed))
+            motion = predict_motion(journey, segment, self.history, age) if not state.signal_lost else None
+            projected = []
+            forecast_budget = 0.0
+            if motion:
+                state.forecast = VehicleForecast(valid_for_seconds=HORIZON_SECONDS, path=motion.path)
+                projected = self.eta_calculator.predict(journey, stops, self.history, motion)
+                forecast_budget = motion.path[-1][0]
             state.next_stops = []
             seen = set()
-            for stop, estimate in predictions:
-                for key in ("eta_seconds", "eta_min_seconds", "eta_max_seconds"):
-                    value = estimate[key]
-                    estimate[key] = None if state.signal_lost else max(0, int(value - correction)) if value is not None else None
+            for index, (stop, estimate) in enumerate(predictions):
                 if stop.stop_id in seen:
                     continue
                 seen.add(stop.stop_id)
-                snapshot.setdefault(stop.stop_id, []).append(dict(
+                # Keep both estimates relative to the fix. Correct once at read time.
+                item = dict(
                     vehicle_id=vid, board_num=state.board_num, route=state.route,
                     route_id=state.route_id, signal_lost=state.signal_lost,
-                    source_age=age, countdown_budget=max(0, 30 - correction) if state.speed > 0 else 0,
-                    **estimate))
+                    timestamp=state.timestamp, source_age=age, countdown_budget=30 if state.speed > 0 else 0,
+                    **estimate)
+                if motion:
+                    item["forecast"] = projected[index][1]
+                    item["forecast_budget"] = forecast_budget
+                snapshot.setdefault(stop.stop_id, []).append(item)
                 if len(state.next_stops) < 5:
-                    state.next_stops.append(NextStopInfo(id=stop.stop_id, name=stop.name, **estimate))
+                    state.next_stops.append(NextStopInfo(id=stop.stop_id, name=stop.name,
+                        **_adjust_eta(estimate, correction, state.signal_lost)))
+                    if state.forecast:
+                        state.forecast.next_stops.append(NextStopInfo(id=stop.stop_id, name=stop.name,
+                            **_adjust_eta(item["forecast"], min(age, forecast_budget), False)))
         self._stop_arrivals_snapshot = snapshot
         self._stop_arrivals_updated_monotonic = time.monotonic()
 
-    def get_vehicles_for_stop(self, stop_id: int, route_filter: int | None = None) -> list[dict]:
+    def get_vehicles_for_stop(self, stop_id: int, route_filter: int | None = None,
+                              forecast: bool = False) -> list[dict]:
         age = max(0, time.monotonic() - self._stop_arrivals_updated_monotonic)
         arrivals = []
         for item in self._stop_arrivals_snapshot.get(stop_id, []):
             if route_filter is not None and item['route_id'] != route_filter:
                 continue
-            row = {k: v for k, v in item.items() if k not in ('source_age', 'countdown_budget')}
-            row['signal_lost'] = item['signal_lost'] or item['source_age'] + age > JourneyTracker.FRESH_SECONDS
-            for key in ('eta_seconds', 'eta_min_seconds', 'eta_max_seconds'):
-                value = row[key]
-                row[key] = None if row['signal_lost'] else max(0, int(value - min(age, item['countdown_budget']))) if value is not None else None
-            arrivals.append(row)
+            source_age = max(0, item["source_age"] + age)
+            row = {k: v for k, v in item.items() if k not in
+                   ("source_age", "countdown_budget", "forecast", "forecast_budget")}
+            row["signal_lost"] = item["signal_lost"] or source_age > JourneyTracker.FRESH_SECONDS
+            row["gps_adjusted"] = forecast and "forecast" in item and source_age <= HORIZON_SECONDS
+            budget = item["countdown_budget"]
+            if row["gps_adjusted"]:
+                row.update(item["forecast"])
+                budget = item["forecast_budget"]
+            arrivals.append(_adjust_eta(row, min(source_age, budget), row["signal_lost"]))
         arrivals.sort(key=lambda a: (a['signal_lost'], a['eta_seconds'] if a['eta_seconds'] is not None else 999999, a['vehicle_id']))
         return arrivals[:15]
