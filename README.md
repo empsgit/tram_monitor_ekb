@@ -7,6 +7,8 @@ short-term estimate alongside the last GPS fix and adjusts arrivals for trams
 with enough evidence of forward motion. A dark dot marks the fix and a dashed
 ring marks the estimate. The forecast blends the local hour, weekday or
 weekend pattern and exact day of the week according to available history.
+The marker moves smoothly along the predicted path. New fixes update the
+GPS dot immediately while the marker follows the revised estimate.
 Unchecking the box immediately restores the GPS view.
 
 ## Recovery Deployment

@@ -67,6 +67,21 @@ WebSocket payloads keep `lat`, `lon` and `timestamp` as observed. The nullable
 The first point is the GPS fix. Both sets of arrival estimates already include
 the source delay as of the poll. The browser only interpolates the position.
 
+The map uses a shared animation frame for moving forecasts. It samples the
+timed path using the age of the real fix and preserves fractional pixels at
+low zoom levels. When a new fix arrives the GPS dot moves immediately. The
+marker can take up to three seconds to join the updated prediction, following
+its bends from the nearest point on the elapsed path. Duplicate timestamps
+cannot restart this transition. A route or direction change, a gap over
+60 seconds or a separation over 120 m from the new path skips the transition.
+The trail starts at the latest GPS fix throughout. Visual smoothing has no
+effect on recorded samples, ETA or the forecast horizon.
+
+Animation stops at the last waypoint. A hidden tab resumes at the current
+source age. With reduced motion enabled, the map samples the forecast once
+per second and skips animated corrections. Disabling the checkbox or losing
+a usable forecast restores the actual marker immediately.
+
 The backend matches two consecutive accepted fixes up to 60 seconds apart to
 one outgoing segment of the confirmed direction. It uses ordered ETTU
 `full_path` waypoints, including unnamed points, and rejects gaps in the path,

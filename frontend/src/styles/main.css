@@ -424,6 +424,13 @@ html, body {
   outline-offset: 1px;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .tram-marker.tram-forecast,
+  .tram-marker.tram-forecast .tram-label {
+    transition: transform 180ms ease-out;
+  }
+}
+
 .tram-marker.tram-target {
   border-color: #10b981;
   box-shadow:

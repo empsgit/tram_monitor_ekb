@@ -2,7 +2,7 @@
 
 import L from "leaflet";
 import type { VehicleData } from "../services/ws-client";
-import { vehicleView, type VehicleView } from "../services/forecast";
+import { beginCorrection, vehicleView, type Coord, type Correction, type VehicleView } from "../services/forecast";
 import { escapeHtml } from "../ui/escape-html";
 
 // Maximally distinct color palette (Kelly's colors + extras)
@@ -48,6 +48,11 @@ interface TrackedVehicle {
   trail?: L.Polyline;
   data: VehicleData;
   heading: number;
+  angle?: number;
+  position: Coord;
+  pixel?: L.Point;
+  pathIndex?: number;
+  correction?: Correction;
   projected: boolean;
   signalLost: boolean;
 }
@@ -68,13 +73,22 @@ export class VehicleLayer {
   private tracked = new Map<string, TrackedVehicle>();
   private layerGroup: L.LayerGroup;
   private timer?: number;
+  private frame?: number;
+  private moving = new Set<TrackedVehicle>();
+  private reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  private zooming = false;
   private forecastEnabled = false;
   private highlightedVehicleIds = new Set<string>();
 
-  constructor(map: L.Map) {
+  constructor(private readonly map: L.Map) {
     map.createPane(GPS_PANE).style.zIndex = "410";
     map.createPane(VEHICLE_PANE).style.zIndex = "420";
     this.layerGroup = L.layerGroup().addTo(map);
+    map.on("zoomstart", () => { this.zooming = true; });
+    map.on("zoomend", () => {
+      this.zooming = false;
+      this.refresh();
+    });
   }
 
   setHighlightedVehicles(vehicleIds: Set<string>): void {
@@ -86,6 +100,8 @@ export class VehicleLayer {
   }
 
   update(vehicles: VehicleData[], forecastEnabled: boolean): void {
+    const smooth = forecastEnabled && this.forecastEnabled && !this.reducedMotion.matches &&
+      !document.hidden && !this.zooming;
     this.forecastEnabled = forecastEnabled;
     const now = Date.now();
     const seen = new Set<string>();
@@ -97,10 +113,16 @@ export class VehicleLayer {
           icon: createIcon(v.route, v.signal_lost),
           pane: VEHICLE_PANE,
         }).bindPopup("", { autoPan: false }).addTo(this.layerGroup);
-        tv = { marker, data: v, heading: v.course, projected: false, signalLost: v.signal_lost };
+        tv = { marker, data: v, position: [v.lat, v.lon], heading: v.course,
+          projected: false, signalLost: v.signal_lost };
         this.tracked.set(v.id, tv);
       } else {
         const prev = tv.data;
+        if (!smooth || prev.route_id !== v.route_id || prev.route !== v.route || prev.direction !== v.direction) {
+          tv.correction = undefined;
+        } else if (prev.timestamp !== v.timestamp) {
+          tv.correction = beginCorrection(prev, tv.position, v, now);
+        }
         if (prev.route !== v.route) {
           tv.heading = v.course;
           tv.marker.setIcon(createIcon(v.route, v.signal_lost));
@@ -114,37 +136,75 @@ export class VehicleLayer {
     }
     for (const [id, tv] of this.tracked) {
       if (!seen.has(id)) {
+        this.moving.delete(tv);
         this.clearTrail(tv);
         this.layerGroup.removeLayer(tv.marker);
         this.tracked.delete(id);
       }
     }
 
-    window.clearInterval(this.timer);
-    if (this.tracked.size) {
-      this.timer = window.setInterval(() => {
-        if (document.hidden) return;
-        const now = Date.now();
-        let expired = false;
-        for (const tv of this.tracked.values()) {
-          if (tv.signalLost) continue;
-          const wasProjected = tv.projected;
-          this.render(tv, now, false);
-          expired ||= wasProjected !== tv.projected || tv.signalLost;
-        }
-        if (expired) this.onExpiry?.();
-      }, forecastEnabled ? 250 : 1000);
+    if (this.timer === undefined && this.tracked.size) {
+      this.timer = window.setInterval(() => this.refresh(), 1000);
+    } else if (!this.tracked.size) {
+      window.clearInterval(this.timer);
+      this.timer = undefined;
     }
+    this.scheduleFrame();
+  }
+
+  private scheduleFrame(): void {
+    if (!this.moving.size || this.reducedMotion.matches || document.hidden || this.zooming) {
+      if (this.frame !== undefined) window.cancelAnimationFrame(this.frame);
+      this.frame = undefined;
+    } else if (this.frame === undefined) {
+      this.frame = window.requestAnimationFrame(() => {
+        this.frame = undefined;
+        this.refresh(false);
+      });
+    }
+  }
+
+  // One animation clock for the fleet. Only the slower expiry check scans parked trams.
+  refresh(all = true): void {
+    if (document.hidden || this.zooming) return;
+    const now = Date.now();
+    let expired = false;
+    for (const tv of all ? this.tracked.values() : this.moving) {
+      if (tv.signalLost) continue;
+      const wasProjected = tv.projected;
+      this.render(tv, now, false);
+      expired ||= wasProjected !== tv.projected || tv.signalLost;
+    }
+    if (expired) this.onExpiry?.();
+    this.scheduleFrame();
   }
 
   private render(tv: TrackedVehicle, now: number, updated: boolean): void {
     const v = tv.data;
-    const view = vehicleView(v, this.forecastEnabled, now);
+    if (tv.correction && (now >= tv.correction.start + tv.correction.duration || this.reducedMotion.matches)) {
+      tv.correction = undefined;
+    }
+    const view = vehicleView(v, this.forecastEnabled, now, tv.correction);
     const changed = view.projected !== tv.projected || view.signalLost !== tv.signalLost;
     if (!updated && !changed && !view.projected) return;
+    if (view.moving) this.moving.add(tv);
+    else this.moving.delete(tv);
+    if (!view.projected) tv.correction = undefined;
     if (view.signalLost !== tv.signalLost) tv.marker.setIcon(createIcon(v.route, view.signalLost));
     tv.projected = view.projected;
     tv.signalLost = view.signalLost;
+    tv.position = view.position;
+
+    // Leaflet rounds layer coordinates to whole pixels. Retain the fraction on
+    // the icon without interfering with Leaflet's own pan and zoom transform.
+    const point = view.projected ? this.map.project(view.position) : undefined;
+    const pixel = point?.round();
+    const icon = tv.marker.getElement();
+    if (icon) icon.style.translate = point && pixel ? `${point.x - pixel.x}px ${point.y - pixel.y}px` : "";
+    const index = view.trail.length - 1;
+    if (!updated && !changed && view.moving && pixel && tv.pixel?.equals(pixel) && tv.pathIndex === index) return;
+    tv.pixel = pixel;
+    tv.pathIndex = index;
 
     let course = tv.heading;
     if (view.projected) {
@@ -159,13 +219,18 @@ export class VehicleLayer {
       }
       if (updated) tv.gps.setLatLng([v.lat, v.lon]);
       tv.trail?.setLatLngs(view.trail);
-      course = heading(view.trail[view.trail.length - 2], view.position, course);
+      const [, lat, lon] = v.forecast!.path[index];
+      course = heading(view.trail[index - 1], [lat, lon], course);
+      if (tv.angle !== undefined) {
+        const delta = (course - tv.angle) * Math.PI / 180;
+        course = tv.angle + Math.atan2(Math.sin(delta), Math.cos(delta)) * 180 / Math.PI;
+      }
     } else {
       this.clearTrail(tv);
     }
 
     tv.marker.setLatLng(view.position);
-    const icon = tv.marker.getElement();
+    tv.angle = course;
     const inner = icon?.querySelector<HTMLElement>(".tram-marker");
     const label = icon?.querySelector<HTMLElement>(".tram-label");
     if (inner) {
@@ -210,6 +275,9 @@ export class VehicleLayer {
 
   clear(): void {
     window.clearInterval(this.timer);
+    this.timer = undefined;
+    this.moving.clear();
+    this.scheduleFrame();
     this.layerGroup.clearLayers();
     this.tracked.clear();
   }

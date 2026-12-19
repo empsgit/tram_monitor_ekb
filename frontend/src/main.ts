@@ -109,6 +109,7 @@ async function main() {
     }
   });
   document.addEventListener("visibilitychange", () => {
+    vehicleLayer.refresh();
     if (listIsVisible()) renderVehicleList(vehicleListEl, store.getVisibleVehicles());
   });
   wsClient.connect();
