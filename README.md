@@ -5,7 +5,9 @@ Real-time tram tracking application for Yekaterinburg, Russia. Shows live tram p
 The **Прогноз движения и прибытия** checkbox is off by default. It shows a
 short-term estimate alongside the last GPS fix and adjusts arrivals for trams
 with enough evidence of forward motion. A dark dot marks the fix and a dashed
-ring marks the estimate. Unchecking the box immediately restores the GPS view.
+ring marks the estimate. The forecast blends the local hour, weekday or
+weekend pattern and exact day of the week according to available history.
+Unchecking the box immediately restores the GPS view.
 
 ## Recovery Deployment
 

@@ -1,16 +1,21 @@
 """Bounded, retryable history writes and real sample quantiles."""
 
-from collections import Counter
-from datetime import datetime, timedelta, timezone
 import logging
+from collections import Counter
+from datetime import UTC, datetime, timedelta, timezone
 
 from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert
 
-from app.models.tables import PositionObservation, StopVisit, SegmentObservation
+from app.models.tables import PositionObservation, SegmentObservation, StopVisit
 
 logger = logging.getLogger(__name__)
 EKB = timezone(timedelta(hours=5))
+MIN_DAY_HOUR = 5
+MIN_HOUR = 8
+MIN_OVERALL = 10
+FORECAST_PRIOR = 40
+Stats = tuple[float, float, float, int]
 
 
 class History:
@@ -22,7 +27,7 @@ class History:
         self.visits: dict[tuple, dict] = {}
         self.segments: dict[tuple, dict] = {}
         self.counters = Counter()
-        self.stats: dict[tuple, tuple[float, float, float, int]] = {}
+        self.stats: dict[tuple, Stats] = {}
         self.stats_updated_at: str | None = None
 
     def enqueue(self, position: dict | None, visits: list[dict], segments: list[dict]) -> None:
@@ -70,7 +75,7 @@ class History:
 
     async def refresh_stats(self) -> None:
         new_stats = {}
-        # Each fallback aggregates RAW samples, never averages of group medians.
+        # All levels use raw samples. Drop unusable groups before buffering results.
         sources = {
             "run": "SELECT route_id, route_version, direction, from_index AS idx, weekday, hour, seconds FROM segment_observations",
             "dwell": """SELECT route_id, route_version, direction, stop_index AS idx,
@@ -82,31 +87,67 @@ class History:
         async with self.session_factory() as session:
             for kind, source in sources.items():
                 result = await session.execute(text(f"""
-                    WITH samples AS ({source})
-                    SELECT route_id, route_version, direction, idx, weekday, hour,
+                    WITH samples AS ({source}), calendar AS (
+                        SELECT *, CASE WHEN weekday >= 5 THEN 'weekend' ELSE 'weekday' END AS day_kind
+                        FROM samples
+                    )
+                    SELECT route_id, route_version, direction, idx, weekday, day_kind, hour,
                         percentile_cont(0.25) WITHIN GROUP (ORDER BY seconds) AS p25,
                         percentile_cont(0.5) WITHIN GROUP (ORDER BY seconds) AS median,
                         percentile_cont(0.75) WITHIN GROUP (ORDER BY seconds) AS p75, count(*) AS n
-                    FROM samples GROUP BY route_id, route_version, direction, idx,
-                    GROUPING SETS ((weekday, hour), (hour), ())
+                    FROM calendar GROUP BY route_id, route_version, direction, idx,
+                    GROUPING SETS ((weekday, day_kind, hour), (day_kind, hour), (hour), ())
+                    HAVING count(*) >= CASE WHEN GROUPING(weekday) = 0 THEN {MIN_DAY_HOUR}
+                                            WHEN GROUPING(hour) = 0 THEN {MIN_HOUR}
+                                            ELSE {MIN_OVERALL} END
                 """))
-                for r in result.mappings():
-                    new_stats[(kind, r["route_id"], r["route_version"], r["direction"], r["idx"], r["weekday"], r["hour"])] = (
-                        r["p25"], r["median"], r["p75"], r["n"])
+                for rid, version, direction, idx, weekday, day_kind, hour, lo, mid, hi, n in result:
+                    day = weekday if weekday is not None else day_kind
+                    new_stats[kind, rid, version, direction, idx, day, hour] = (lo, mid, hi, n)
         self.stats = new_stats
-        self.stats_updated_at = datetime.now(timezone.utc).isoformat()
+        self.stats_updated_at = datetime.now(UTC).isoformat()
 
     def lookup(self, kind: str, route_id: int, version: str, direction: int,
-               index: int, at: datetime) -> tuple[float, float, float, int] | None:
+               index: int, at: datetime) -> Stats | None:
         local = at.astimezone(EKB)
-        for weekday, hour, minimum in ((local.weekday(), local.hour, 5), (None, local.hour, 8), (None, None, 10)):
+        for weekday, hour, minimum in ((local.weekday(), local.hour, MIN_DAY_HOUR),
+                                       (None, local.hour, MIN_HOUR), (None, None, MIN_OVERALL)):
             value = self.stats.get((kind, route_id, version, direction, index, weekday, hour))
             if value and value[3] >= minimum:
                 return value
         return None
 
+    def lookup_forecast(self, kind: str, route_id: int, version: str, direction: int,
+                        index: int, at: datetime) -> Stats | None:
+        """Shrink sparse calendar estimates towards the broader local profile."""
+        local = at.astimezone(EKB)
+        day_kind = "weekend" if local.weekday() >= 5 else "weekday"
+        estimate = None
+        for day, hour, minimum in (
+            (None, None, MIN_OVERALL),
+            (None, local.hour, MIN_HOUR),
+            (day_kind, local.hour, MIN_HOUR),
+            (local.weekday(), local.hour, MIN_DAY_HOUR),
+        ):
+            group = self.stats.get((kind, route_id, version, direction, index, day, hour))
+            if not group or group[3] < minimum:
+                continue
+            if estimate is None:
+                estimate = group
+                continue
+            # Nested counts overlap. Report only the most specific group's size.
+            lo, mid, hi, n = group
+            w = n / (n + FORECAST_PRIOR)
+            estimate = (
+                (1 - w) * estimate[0] + w * lo,
+                (1 - w) * estimate[1] + w * mid,
+                (1 - w) * estimate[2] + w * hi,
+                n,
+            )
+        return estimate
+
     async def retain(self, position_days: int, sample_days: int) -> None:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         for table, column, days in (("position_observations", "observed_at", position_days),
                                     ("stop_visits", "arrived_at", sample_days),
                                     ("segment_observations", "arrived_at", sample_days)):

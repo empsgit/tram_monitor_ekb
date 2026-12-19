@@ -33,11 +33,18 @@ malformed ATIME is not replaced with server time to manufacture training samples
 
 ## Statistics and ETA
 
-Every five minutes PostgreSQL calculates true `percentile_cont` p25/median/p75
-from raw samples. Exact weekday/hour groups require 5 samples, hour-only groups
-8, all-time groups 10. Day/hour use Asia/Yekaterinburg, including UTC day rollover.
-Fallback groups are independently computed from raw rows, not averaged medians.
-Directions, stop occurrences and route versions never mix.
+Every five minutes PostgreSQL calculates `percentile_cont` p25/median/p75
+independently for each group from raw samples. The default ETA uses the first
+available group in this order.
+
+1. Same day of week and hour, at least 5 samples.
+2. Same hour across all days, at least 8 samples.
+3. All times, at least 10 samples.
+
+The local time zone is Asia/Yekaterinburg. Runs use departure time and dwell
+uses arrival time. For later stops the estimated times advance the calendar,
+including across midnight. Directions, stop occurrences and route versions
+never mix. Diagnostics count only groups that reach their sample minimum.
 
 ETA adds run medians and intermediate dwell medians, scaling the first segment by
 remaining straight-line distance. It does not apply instantaneous speed to the
@@ -67,7 +74,7 @@ ambiguous matches, offsets over 45 m and forward progress below 8 m. A current
 visit, zero speed, an implausible movement or a lost signal suppresses motion.
 
 Speed weights are 50% measured progress, 25% reported velocity and 25% typical
-segment speed. Typical speed uses the segment median and the measured run
+segment speed. Typical speed uses the calendar estimate below and the measured run
 length between the 90 m departure and 60 m arrival radii. It falls back to
 5 m/s. These weights are heuristics. The projection stops at the earliest of
 60 seconds, 200 m or entry to the next stop's 60 m radius. The remaining
@@ -82,6 +89,28 @@ and `timestamp` carries the observation time. Without a usable projection the
 client keeps the GPS point and the default ETA. After 120 seconds without a
 fresh observation the ETA disappears. Predicted positions never enter the
 tracker, stop detector, training history or database.
+
+### Calendar estimates
+
+When motion is available the optional forecast combines the run and dwell
+profiles from broadest to most specific. It starts with all times, then the
+local hour, then that hour on Monday–Friday or Saturday–Sunday (8 samples
+minimum), then that hour on the exact day of the week. The remaining minimums
+are the same as for default ETA. The first qualifying group is used in full.
+Each later group of size `n` gets weight `n / (n + 40)`, with the rest of the
+weight on the estimate so far. For example, 5 Tuesday observations get 11%
+weight and 40 get 50%. The same blend applies to each of the three quantiles.
+These are smoothed estimates. Counts overlap, so the reported count belongs
+to the most specific qualifying group.
+
+This calendar uses the day of the week without holiday overrides. It has no
+explicit weather or seasonal input. Recent observed delays can affect the
+correction below. Both sides of the live calibration comparison use the same
+calendar profile. To evaluate the calendar separately, freeze the history
+before the test period, excluding runs and visits that ended after the cutoff.
+Compare the two lookups on subsequent observations at the same departure or
+arrival time. For multi-stop tests advance each estimate by its own predicted
+run and dwell times, without reading subsequent actual times until scoring.
 
 ### Learning from later fixes
 

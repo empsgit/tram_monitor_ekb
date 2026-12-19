@@ -83,6 +83,23 @@ def test_real_position_is_immutable_and_eta_is_opt_in(tracker, monkeypatch):
     assert tracker.get_vehicles_for_stop(2, forecast=True)[0]["eta_seconds"] is None
 
 
+def test_calendar_profile_changes_only_the_opt_in_motion_and_arrivals(tracker):
+    state = moving(tracker)
+    default_stops = state.next_stops.copy()
+    before = state.forecast
+    version = tracker._route_versions[1]
+    tracker.history.stats["run", 1, version, 0, 1, "weekday", 13] = (100, 145, 180, 8)
+    tracker.history.stats["dwell", 1, version, 0, 2, "weekday", 13] = (30, 45, 55, 8)
+    tracker.history.stats["run", 1, version, 0, 2, "weekday", 13] = (60, 80, 100, 8)
+    tracker._rebuild_stop_arrivals_snapshot()
+    after = state.forecast
+    assert after.path[0] == before.path[0] == (0, state.lat, state.lon)
+    assert after.path[-1][0] > before.path[-1][0]
+    assert after.next_stops[0].eta_seconds > before.next_stops[0].eta_seconds
+    assert after.next_stops[1].eta_seconds == after.next_stops[0].eta_seconds + 45 + 80
+    assert state.next_stops == default_stops
+
+
 def test_projection_reanchors_on_new_fix_and_never_passes_next_stop(tracker):
     moving(tracker)
     state = fix(tracker, 1.45, 90, lon=60.6001)

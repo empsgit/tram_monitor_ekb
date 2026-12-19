@@ -46,10 +46,24 @@ async def main():
     await history.flush()
     await history.refresh_stats()
     assert history.lookup("run", 1, "v1", 0, 0, now) == (40, 50, 60, 5)
+    assert history.lookup_forecast("run", 1, "v1", 0, 0, now) == (40, 50, 60, 5)
     assert history.lookup("run", 1, "v2", 0, 0, now) is None
     async with sessions() as session:
         assert (await session.execute(text("SELECT count(*) FROM segment_observations"))).scalar() == 5
         assert (await session.execute(text("SELECT count(*) FROM stop_visits WHERE departed_at IS NOT NULL"))).scalar() == 1
+    # Saturday and Sunday are individually sparse. Together they qualify.
+    weekend = []
+    for i in range(8):
+        start = now + timedelta(days=4 + i % 2)
+        weekend.append({**segments[0], "trip_id": f"weekend-{i}", "seconds": 90,
+                        "departed_at": start, "arrived_at": start + timedelta(seconds=90)})
+    history.enqueue(None, [], weekend)
+    await history.flush()
+    await history.refresh_stats()
+    assert history.stats["run", 1, "v1", 0, 0, "weekend", 13] == (90, 90, 90, 8)
+    assert ("run", 1, "v1", 0, 0, 5, 13) not in history.stats
+    assert history.lookup("run", 1, "v1", 0, 0, now + timedelta(days=4))[3] == 13
+    assert history.lookup_forecast("run", 1, "v1", 0, 0, now + timedelta(days=4))[3] == 8
     tracker = VehicleTracker(None, None, sessions)
     async with sessions() as session:
         await session.execute(text("INSERT INTO data_cache_meta VALUES ('ettu_stops', now()) ON CONFLICT DO NOTHING"))

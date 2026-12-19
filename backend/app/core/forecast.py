@@ -65,8 +65,8 @@ def predict_motion(journey: Journey, segment: SegmentPath | None, history: Histo
     remaining = segment.length_m - current - JourneyTracker.ARRIVAL_RADIUS
     if remaining <= 0:
         return None
-    run = history.lookup("run", journey.route_id, journey.version, journey.direction,
-                         journey.passed, run_start(journey))
+    run = history.lookup_forecast("run", journey.route_id, journey.version, journey.direction,
+                                  journey.passed, run_start(journey))
     run_length = segment.length_m - JourneyTracker.DEPARTURE_RADIUS - JourneyTracker.ARRIVAL_RADIUS
     typical = max(1.0, min(18.0, run_length / run[1])) if run and run_length > 0 else 5.0
     speed = 0.5 * measured + 0.25 * (journey.speed / 3.6) + 0.25 * typical

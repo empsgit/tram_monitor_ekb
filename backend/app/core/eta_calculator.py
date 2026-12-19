@@ -35,6 +35,7 @@ class EtaCalculator:
         """
         if journey.direction is None or journey.observed_at is None:
             return []
+        lookup = history.lookup_forecast if motion is not None else history.lookup
         low = middle = high = 0.0
         historical = fallback = 0
         results = []
@@ -47,7 +48,7 @@ class EtaCalculator:
             if not at_stop:
                 previous = stops[index - 1] if index else None
                 length = _gps_dist_m(previous.lat, previous.lon, stop.lat, stop.lon) if previous else distance
-                run = history.lookup("run", journey.route_id, journey.version, journey.direction, index - 1, at) if previous else None
+                run = lookup("run", journey.route_id, journey.version, journey.direction, index - 1, at) if previous else None
                 fraction = min(1.0, distance / max(1, length)) if index == start else 1.0
                 if run:
                     a, b, c, _ = run
@@ -70,7 +71,7 @@ class EtaCalculator:
                 "eta_source": "mixed" if historical and fallback else "history" if historical else "fallback",
             }))
             arrival = journey.visit["arrived_at"] if at_stop else journey.observed_at + timedelta(seconds=middle)
-            dwell = history.lookup("dwell", journey.route_id, journey.version, journey.direction, index, arrival)
+            dwell = lookup("dwell", journey.route_id, journey.version, journey.direction, index, arrival)
             a, b, c = dwell[:3] if dwell else (10, 20, 45)
             elapsed = (journey.observed_at - journey.visit["arrived_at"]).total_seconds() if at_stop else 0
             low += max(0, a - elapsed)
