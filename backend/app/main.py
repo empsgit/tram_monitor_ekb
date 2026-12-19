@@ -72,6 +72,7 @@ async def lifespan(app: FastAPI):
         logger.error("Could not load routes after 3 attempts - will keep retrying via scheduler")
 
     await tracker.maintain_history()
+    await tracker.restore_calibration()
 
     # Start scheduler
     scheduler = create_scheduler(tracker)

@@ -72,8 +72,9 @@ length between the 90 m departure and 60 m arrival radii. It falls back to
 5 m/s. These weights are heuristics. The projection stops at the earliest of
 60 seconds, 200 m or entry to the next stop's 60 m radius. The remaining
 distance uses typical speed. Later stops retain their run and dwell estimates.
-The forecast countdown is limited to the projected travel time. A new accepted
-fix replaces the forecast. Repeated ATIME cannot extend the horizon.
+The forecast countdown uses the original projected travel time plus any
+positive arrival correction, capped at 60 seconds. A new accepted fix replaces
+the forecast. Repeated ATIME cannot extend the horizon.
 
 `GET /api/stops/{id}/arrivals?forecast=true` applies the same correction before
 sorting and limiting the response. `gps_adjusted` identifies an active correction
@@ -81,6 +82,61 @@ and `timestamp` carries the observation time. Without a usable projection the
 client keeps the GPS point and the default ETA. After 120 seconds without a
 fresh observation the ETA disappears. Predicted positions never enter the
 tracker, stop detector, training history or database.
+
+### Learning from later fixes
+
+When recording is enabled, the forecast also measures the signed errors of
+the original formula against fresh observations. The two corrections are
+independent. They only affect the optional forecast. Long-term run and dwell
+quantiles continue to refresh every five minutes.
+
+- For speed, the next accepted GPS fix must still be on the same segment
+  5–45 seconds later and outside a stop visit. Observed progress is compared
+  to the uncorrected speed. Groups distinguish approaching a stop (under 100 m
+  remaining) and the difference between reported and measured speed, rounded
+  to metres per second and clipped to ±2.
+- For ETA, the first eligible prediction on each approach is compared with
+  the confirmed visit at the next sequence index within 300 seconds. A GPS
+  jump, skipped visit, change of trip or unconfirmed direction drops the target.
+  Learning uses time from ATIME to arrival, including approaches completed
+  during transmission. Live accuracy reporting separately scores future arrivals.
+  Standing at a stop and polling the same timestamp do not add samples.
+
+Each group is specific to route, version and direction. It keeps at most 80
+errors from the last 90 minutes. Fewer than five samples produce no correction.
+The median error is capped at ±2.5 m/s or ±30 seconds, then weighted by
+`n / (n + 5)`. Speed changes are further limited to 40%. ETA uses 65% of its
+weighted error and cannot shorten the original estimate by more than 40%.
+The projected path still starts at the real fix and obeys the same limits.
+
+At startup the backend replays up to 40,000 recent rows in receive order
+against the current catalog and statistics to warm the correction model.
+This is an approximation using today's statistics. It creates no live
+journeys, persisted history or forecasts sent to clients. A failed replay
+leaves the baseline available and calibration starts with live observations.
+The `calibration` section of diagnostics shows cumulative sample counts since
+startup (including replay) and the number of currently adjusted vehicles.
+
+### Live comparison
+
+From `backend`, with `httpx` and `websockets>=12` installed, run
+
+```sh
+python -B -m tests.monitor_forecast --base-url http://localhost:3000 --seconds 3600 --grace 300
+```
+
+The monitor collects unique observations for an hour and allows five more
+minutes for pending observations to resolve. It prints aggregate JSON every
+five minutes and at completion. `position_m` compares the last real point and
+the projection at a subsequent GPS timestamp. `within_5s_m` keeps comparisons
+within five seconds of the original receipt time. `future_eta_s` uses actual
+entries into the 60 m stop radius after receipt. A missed visit cannot be scored.
+
+With corrections, vehicle forecasts include `speed_adjustment_mps`,
+`eta_adjustment_seconds`, `reference_path` and `reference_eta_seconds`.
+The monitor uses the latter two in `reference_vs_forecast` to compare against
+the uncorrected formula on the same fixes. Counts may differ between metrics
+and multiple predictions can refer to the same eventual arrival.
 
 ## Retention and Operations
 

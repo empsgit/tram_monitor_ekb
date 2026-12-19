@@ -19,6 +19,10 @@ class VehicleForecast(BaseModel):
     valid_for_seconds: int
     path: list[tuple[float, float, float]]  # seconds from timestamp, lat, lon
     next_stops: list[NextStopInfo] = []
+    speed_adjustment_mps: float = 0.0
+    eta_adjustment_seconds: float = 0.0
+    reference_path: list[tuple[float, float, float]] | None = None
+    reference_eta_seconds: int | None = None
 
 
 class VehicleState(BaseModel):

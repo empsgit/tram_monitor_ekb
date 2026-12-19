@@ -13,6 +13,7 @@ from sqlalchemy import text
 
 from app.config import settings
 from app.core.broadcaster import Broadcaster
+from app.core.calibration import Calibration, WINDOW
 from app.core.eta_calculator import EtaCalculator
 from app.core.forecast import HORIZON_SECONDS, predict_motion
 from app.core.history import History
@@ -78,6 +79,7 @@ class VehicleTracker:
         self.eta_calculator = EtaCalculator()
         self.journeys = JourneyTracker()
         self.history = History(session_factory)
+        self.calibration = Calibration()
         self._route_versions: dict[int, str] = {}
         self._segment_paths: dict[int, dict[tuple[int, int], SegmentPath]] = {}
         self._history_seen: dict[str, datetime.datetime] = {}
@@ -146,6 +148,7 @@ class VehicleTracker:
         for vid, journey in list(self.journeys.states.items()):
             if self._route_versions.get(journey.route_id) != journey.version:
                 del self.journeys.states[vid]
+                self.calibration.discard(vid)
                 self._vehicle_all_next_stops.pop(vid, None)
                 state = self.current_states.get(vid)
                 if state:
@@ -327,6 +330,7 @@ class VehicleTracker:
                     self._vehicle_all_next_stops.pop(vid, None)
                     self._vehicle_data_age.pop(vid, None)
                     self.journeys.states.pop(vid, None)
+                    self.calibration.discard(vid)
                     self._history_seen.pop(vid, None)
                     continue
                 state.signal_lost = age > JourneyTracker.FRESH_SECONDS
@@ -349,6 +353,11 @@ class VehicleTracker:
         self.history.counters[result.quality] += 1
         journey = self.journeys.states.get(rv.dev_id)
         if settings.history_recording_enabled:
+            if result.quality == "gps_jump":
+                self.calibration.discard(rv.dev_id)
+            if result.accepted and journey:
+                segment = self._segment_paths.get(route_id, {}).get((journey.direction, journey.passed))
+                self.calibration.observe(rv.dev_id, journey, segment, now)
             position = None
             if (rv.atime_utc and result.quality not in ("invalid_position", "future_time", "duplicate", "out_of_order")
                     and self._history_seen.get(rv.dev_id) != rv.atime_utc):
@@ -384,10 +393,63 @@ class VehicleTracker:
 
     async def maintain_history(self) -> None:
         try:
+            self.calibration.prune(datetime.datetime.now(datetime.timezone.utc))
             await self.history.retain(settings.position_retention_days, settings.sample_retention_days)
             await self.history.refresh_stats()
         except Exception:
             logger.exception("History maintenance failed")
+
+    async def restore_calibration(self) -> None:
+        """Recover recent errors without publishing fixes or creating any visits."""
+        if not settings.history_recording_enabled or not self._segment_paths:
+            return
+        try:
+            async with self.session_factory() as session:
+                # Bound the indexed scan, then replay in the order fixes were received.
+                result = await session.execute(text("""
+                    SELECT * FROM (
+                        SELECT vehicle_id, route_id, route_version, direction, observed_at, received_at,
+                               lat, lon, speed, quality
+                        FROM position_observations
+                        WHERE observed_at >= now() - CAST(:window AS interval)
+                          AND quality IN ('accepted', 'gps_jump')
+                        ORDER BY observed_at DESC LIMIT 40000
+                    ) recent ORDER BY received_at, observed_at
+                """), {"window": WINDOW})
+            self.calibration = self._replay_calibration(result.mappings())
+            logger.info("Restored forecast calibration: %s", dict(self.calibration.counts))
+        except Exception:
+            logger.exception("Could not restore calibration, learning from incoming fixes")
+
+    def _replay_calibration(self, rows) -> Calibration:
+        learned = Calibration()
+        journeys = JourneyTracker()
+        for row in rows:
+            vid, rid = row["vehicle_id"], row["route_id"]
+            version = row["route_version"]
+            if not version or self._route_versions.get(rid) != version or row["quality"] != "accepted":
+                learned.discard(vid)
+                journeys.states.pop(vid, None)
+                continue
+            at, now = row["observed_at"], row["received_at"]
+            result = journeys.observe(vid, rid, version, self.stop_detector._stops[rid],
+                                      row["lat"], row["lon"], row["speed"], at, now)
+            if not result.accepted:
+                learned.discard(vid)
+                continue
+            journey = journeys.states[vid]
+            if journey.direction is None or journey.direction != row["direction"]:
+                # The bounded replay can start mid-trip, including on a loop.
+                learned.discard(vid)
+                continue
+            segment = self._segment_paths[rid].get((journey.direction, journey.passed))
+            learned.observe(vid, journey, segment, now)
+            predict_motion(journey, segment, self.history, (now - at).total_seconds(),
+                           calibration=learned, vehicle_id=vid)
+        # Live trips have their own identities and must earn their own labels.
+        learned.speed_targets.clear()
+        learned.arrival_targets.clear()
+        return learned
 
     async def _fetch_osrm_geometry(
         self, stops: list[dict]
@@ -672,6 +734,12 @@ out geom;
             "vehicles_matched_to_route": matched,
             "vehicles_unmatched": total_vehicles - matched,
             "vehicles_with_forecast": sum(v.forecast is not None for v in self.current_states.values()),
+            "calibration": {
+                "speed_samples_total": self.calibration.counts["speed"],
+                "arrival_samples_total": self.calibration.counts["arrival"],
+                "adjusted_vehicles": sum(bool(v.forecast and v.forecast.reference_path)
+                                         for v in self.current_states.values()),
+            },
             "routes": sorted(route_diags, key=lambda r: r["route_number"]),
         }
 
@@ -690,13 +758,22 @@ out geom;
             age = self._vehicle_data_age.get(vid, 0)
             correction = min(30, max(0, age)) if state.speed > 0 else 0
             segment = self._segment_paths.get(journey.route_id, {}).get((journey.direction, journey.passed))
-            motion = predict_motion(journey, segment, self.history, age) if not state.signal_lost else None
+            motion = predict_motion(
+                journey, segment, self.history, age, vehicle_id=vid,
+                calibration=self.calibration if settings.history_recording_enabled else None,
+            ) if not state.signal_lost else None
             projected = []
             forecast_budget = 0.0
             if motion:
-                state.forecast = VehicleForecast(valid_for_seconds=HORIZON_SECONDS, path=motion.path)
+                state.forecast = VehicleForecast(
+                    valid_for_seconds=HORIZON_SECONDS, path=motion.path,
+                    speed_adjustment_mps=motion.speed_adjustment_mps,
+                    eta_adjustment_seconds=motion.eta_adjustment_seconds,
+                    reference_path=motion.reference_path,
+                    reference_eta_seconds=motion.reference_eta(age),
+                )
                 projected = self.eta_calculator.predict(journey, stops, self.history, motion)
-                forecast_budget = motion.path[-1][0]
+                forecast_budget = motion.countdown_budget
             state.next_stops = []
             seen = set()
             for index, (stop, estimate) in enumerate(predictions):
